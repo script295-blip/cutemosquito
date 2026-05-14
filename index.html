@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>모기 잡기</title>
+  <style>
+    :root {
+      --bg1: #e6efe4;
+      --bg2: #c8d7c2;
+      --panel: rgba(20, 28, 24, 0.78);
+      --text: #f7f5ee;
+      --accent: #d64646;
+      --shadow: rgba(0, 0, 0, 0.22);
+    }
+
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html,
+    body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: "Trebuchet MS", "Apple SD Gothic Neo", sans-serif;
+      background:
+        radial-gradient(circle at 20% 20%, rgba(255, 255, 255, 0.8), transparent 28%),
+        radial-gradient(circle at 80% 30%, rgba(255, 255, 255, 0.4), transparent 22%),
+        linear-gradient(180deg, var(--bg1), var(--bg2));
+      cursor: crosshair;
+    }
+
+    #game {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+
+    .hud {
+      position: absolute;
+      top: 18px;
+      left: 18px;
+      z-index: 30;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+      color: var(--text);
+    }
+
+    .chip {
+      padding: 10px 14px;
+      border-radius: 999px;
+      background: var(--panel);
+      box-shadow: 0 10px 24px var(--shadow);
+      font-size: 14px;
+      letter-spacing: 0.04em;
+    }
+
+    .mosquito {
+      position: absolute;
+      width: 250px;
+      height: 190px;
+      transform-origin: 50% 50%;
+      filter: drop-shadow(0 10px 16px rgba(0, 0, 0, 0.16));
+      pointer-events: none;
+      will-change: transform, left, top;
+      z-index: 20;
+    }
+
+    .mosquito img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+    }
+
+    .mosquito[data-skin="plush"] {
+      width: 230px;
+      height: 210px;
+    }
+
+    .splat {
+      position: absolute;
+      width: 92px;
+      height: 136px;
+      pointer-events: none;
+      z-index: 8;
+      transform: rotate(7deg);
+    }
+
+    .splat img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+    }
+
+    .flash {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(circle at var(--x) var(--y), rgba(255, 80, 80, 0.22), transparent 18%);
+      opacity: 0;
+      transition: opacity 120ms ease-out;
+    }
+
+    .flash.show {
+      opacity: 1;
+    }
+
+    @media (max-width: 720px) {
+      .mosquito {
+        width: 210px;
+        height: 160px;
+      }
+
+      .mosquito[data-skin="plush"] {
+        width: 190px;
+        height: 175px;
+      }
+
+      .hud {
+        font-size: 13px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="game">
+    <div class="hud">
+      <div class="chip">죽인모기: <strong id="score">0</strong></div>
+      <div class="chip">그냥 박수침ㅋ: <strong id="misses">0</strong></div>
+    </div>
+    <div class="flash" id="flash"></div>
+    <div id="swarm" aria-hidden="true"></div>
+  </div>
+
+  <script>
+    const game = document.getElementById("game");
+    const swarm = document.getElementById("swarm");
+    const scoreEl = document.getElementById("score");
+    const missesEl = document.getElementById("misses");
+    const flash = document.getElementById("flash");
+    const SPLAT_SRC = "assets/mosquito-splat.png";
+    const BUZZ_SRC = "assets/mosquito-buzz.mp3";
+
+    const SKINS = {
+      cartoon: {
+        width: 250,
+        height: 190,
+        hitRadius: 14,
+        bodyOffsetX: 145,
+        bodyOffsetY: 90,
+        src: "assets/mosquito-cartoon.png"
+      },
+      plush: {
+        width: 230,
+        height: 210,
+        hitRadius: 13,
+        bodyOffsetX: 113,
+        bodyOffsetY: 95,
+        src: "assets/mosquito-plush.png"
+      },
+      real: {
+        width: 220,
+        height: 220,
+        hitRadius: 12,
+        bodyOffsetX: 132,
+        bodyOffsetY: 112,
+        src: "assets/mosquito-real.png"
+      }
+    };
+
+    const SKIN_KEYS = Object.keys(SKINS);
+
+    const state = {
+      running: false,
+      score: 0,
+      misses: 0,
+      mosquitoes: [],
+      buzzingAudio: null,
+      audioCtx: null,
+      masterGain: null,
+      lastTime: 0
+    };
+
+    function clamp(value, min, max) {
+      return Math.min(max, Math.max(min, value));
+    }
+
+    function rand(min, max) {
+      return Math.random() * (max - min) + min;
+    }
+
+    function initAudio() {
+      if (!state.buzzingAudio) {
+        const buzzingAudio = new Audio(encodeURI(BUZZ_SRC));
+        buzzingAudio.loop = true;
+        buzzingAudio.preload = "auto";
+        buzzingAudio.volume = 0.55;
+        state.buzzingAudio = buzzingAudio;
+      }
+
+      if (state.audioCtx) return;
+
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.055;
+      masterGain.connect(audioCtx.destination);
+
+      state.audioCtx = audioCtx;
+      state.masterGain = masterGain;
+    }
+
+    function playClickTone(hit) {
+      if (!state.audioCtx) return;
+      const now = state.audioCtx.currentTime;
+      const osc = state.audioCtx.createOscillator();
+      const gain = state.audioCtx.createGain();
+      osc.type = hit ? "square" : "triangle";
+      osc.frequency.setValueAtTime(hit ? 180 : 110, now);
+      osc.frequency.exponentialRampToValueAtTime(hit ? 70 : 60, now + 0.12);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(hit ? 0.09 : 0.03, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.13);
+      osc.connect(gain);
+      gain.connect(state.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.15);
+    }
+
+    function pulseBuzz() {
+      if (!state.buzzingAudio) return;
+      state.buzzingAudio.volume = Math.min(0.42 + state.mosquitoes.length * 0.04, 0.82);
+    }
+
+    function randomSkin() {
+      return SKIN_KEYS[Math.floor(Math.random() * SKIN_KEYS.length)];
+    }
+
+    function buildMosquito(id, skinName = randomSkin()) {
+      const skin = SKINS[skinName];
+      const element = document.createElement("div");
+      element.className = "mosquito";
+      element.dataset.skin = skinName;
+      const img = document.createElement("img");
+      img.src = encodeURI(skin.src);
+      img.alt = "";
+      img.draggable = false;
+      element.appendChild(img);
+      swarm.appendChild(element);
+
+      const speed = rand(320, 520);
+      const angle = rand(0, Math.PI * 2);
+      return {
+        id,
+        skin: skinName,
+        element,
+        width: skin.width,
+        height: skin.height,
+        hitRadius: skin.hitRadius,
+        bodyOffsetX: skin.bodyOffsetX,
+        bodyOffsetY: skin.bodyOffsetY,
+        x: rand(innerWidth * 0.15, innerWidth * 0.75),
+        y: rand(innerHeight * 0.12, innerHeight * 0.72),
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        angle: 0,
+        wobble: rand(0, Math.PI * 2),
+        retargetAt: performance.now() + rand(140, 360)
+      };
+    }
+
+    function respawnMosquito(mosquito) {
+      const skinName = randomSkin();
+      const skin = SKINS[skinName];
+      mosquito.skin = skinName;
+      mosquito.width = skin.width;
+      mosquito.height = skin.height;
+      mosquito.hitRadius = skin.hitRadius;
+      mosquito.bodyOffsetX = skin.bodyOffsetX;
+      mosquito.bodyOffsetY = skin.bodyOffsetY;
+      mosquito.element.dataset.skin = skinName;
+      const img = mosquito.element.querySelector("img");
+      img.src = encodeURI(skin.src);
+      mosquito.x = rand(innerWidth * 0.12, innerWidth * 0.78);
+      mosquito.y = rand(innerHeight * 0.12, innerHeight * 0.76);
+      const speed = rand(340, 560);
+      const angle = rand(0, Math.PI * 2);
+      mosquito.vx = Math.cos(angle) * speed;
+      mosquito.vy = Math.sin(angle) * speed;
+      mosquito.wobble = rand(0, Math.PI * 2);
+      mosquito.retargetAt = performance.now() + rand(130, 320);
+      pulseBuzz();
+    }
+
+    function squish(x, y) {
+      const splat = document.createElement("div");
+      splat.className = "splat";
+      const img = document.createElement("img");
+      img.src = encodeURI(SPLAT_SRC);
+      img.alt = "";
+      img.draggable = false;
+      splat.appendChild(img);
+      splat.style.left = `${x - 30}px`;
+      splat.style.top = `${y - 18}px`;
+      game.appendChild(splat);
+    }
+
+    function retarget(mosquito, now) {
+      if (now < mosquito.retargetAt) return;
+      mosquito.retargetAt = now + rand(130, 360);
+      mosquito.vx += rand(-190, 190);
+      mosquito.vy += rand(-190, 190);
+      const cap = rand(360, 560);
+      const speed = Math.hypot(mosquito.vx, mosquito.vy) || 1;
+      mosquito.vx = (mosquito.vx / speed) * cap;
+      mosquito.vy = (mosquito.vy / speed) * cap;
+      pulseBuzz();
+    }
+
+    function tick(now) {
+      if (!state.running) return;
+      const dt = Math.min((now - state.lastTime) / 1000, 0.03);
+      state.lastTime = now;
+
+      for (const mosquito of state.mosquitoes) {
+        retarget(mosquito, now);
+        mosquito.wobble += dt * 14;
+        mosquito.x += mosquito.vx * dt;
+        mosquito.y += mosquito.vy * dt;
+
+        const margin = 18;
+        const maxX = innerWidth - mosquito.width - margin;
+        const maxY = innerHeight - mosquito.height - margin;
+
+        if (mosquito.x < margin || mosquito.x > maxX) {
+          mosquito.vx *= -1;
+          mosquito.x = clamp(mosquito.x, margin, maxX);
+        }
+        if (mosquito.y < margin || mosquito.y > maxY) {
+          mosquito.vy *= -1;
+          mosquito.y = clamp(mosquito.y, margin, maxY);
+        }
+
+        const wobbleX = Math.sin(mosquito.wobble * 1.7) * 8;
+        const wobbleY = Math.cos(mosquito.wobble * 2.2) * 6;
+        mosquito.angle = Math.atan2(mosquito.vy, mosquito.vx) * 180 / Math.PI;
+
+        mosquito.element.style.left = `${mosquito.x + wobbleX}px`;
+        mosquito.element.style.top = `${mosquito.y + wobbleY}px`;
+        mosquito.element.style.transform = `rotate(${mosquito.angle * 0.14}deg) scale(${mosquito.vx < 0 ? -1 : 1}, 1)`;
+      }
+
+      requestAnimationFrame(tick);
+    }
+
+    function showFlash(clientX, clientY) {
+      flash.style.setProperty("--x", `${clientX}px`);
+      flash.style.setProperty("--y", `${clientY}px`);
+      flash.classList.add("show");
+      clearTimeout(showFlash.timer);
+      showFlash.timer = setTimeout(() => flash.classList.remove("show"), 90);
+    }
+
+    function syncSwarmSize() {
+      const targetCount = 1 + Math.floor(state.misses / 10);
+      while (state.mosquitoes.length < targetCount) {
+        state.mosquitoes.push(buildMosquito(state.mosquitoes.length));
+      }
+      pulseBuzz();
+    }
+
+    function startGame() {
+      if (state.running) return;
+      state.running = true;
+      syncSwarmSize();
+      state.lastTime = performance.now();
+      requestAnimationFrame(tick);
+    }
+
+    function handleHit(clientX, clientY) {
+      let target = null;
+
+      for (const mosquito of state.mosquitoes) {
+        const bodyX = mosquito.x + mosquito.bodyOffsetX;
+        const bodyY = mosquito.y + mosquito.bodyOffsetY;
+        const dist = Math.hypot(clientX - bodyX, clientY - bodyY);
+        if (dist <= mosquito.hitRadius) {
+          target = { mosquito, bodyX, bodyY };
+          break;
+        }
+      }
+
+      if (target) {
+        state.score += 1;
+        scoreEl.textContent = state.score;
+        playClickTone(true);
+        squish(target.bodyX, target.bodyY);
+        respawnMosquito(target.mosquito);
+      } else {
+        state.misses += 1;
+        missesEl.textContent = state.misses;
+        playClickTone(false);
+        syncSwarmSize();
+      }
+      showFlash(clientX, clientY);
+    }
+
+    window.addEventListener("resize", () => {
+      for (const mosquito of state.mosquitoes) {
+        mosquito.x = clamp(mosquito.x, 18, innerWidth - mosquito.width - 18);
+        mosquito.y = clamp(mosquito.y, 18, innerHeight - mosquito.height - 18);
+      }
+    });
+
+    game.addEventListener("pointerdown", (event) => {
+      if (!state.audioCtx) {
+        initAudio();
+      }
+      if (state.buzzingAudio?.paused) {
+        state.buzzingAudio.play().catch(() => {});
+      }
+      if (state.audioCtx?.state !== "running") {
+        state.audioCtx.resume();
+      }
+      if (!state.running) return;
+      handleHit(event.clientX, event.clientY);
+    });
+
+    startGame();
+  </script>
+</body>
+</html>
